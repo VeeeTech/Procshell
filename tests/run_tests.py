@@ -41,6 +41,7 @@ class Shell:
             with open(os.path.join(self.home, ".procshellrc"), "w") as f:
                 f.write(rc)
         env = {"HOME": self.home, "PATH": os.environ["PATH"], "TERM": "xterm", "LOGNAME": "tester", "LC_ALL": "C"}
+        self.unread = b""  # output read by drain() that no test has looked at yet
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
             os.chdir(self.home)
@@ -69,7 +70,7 @@ class Shell:
 
     def read_until(self, wanted, timeout=TIMEOUT):
         """Reads until the bytes appear. Raises if they don't."""
-        data = b""
+        data, self.unread = self.unread, b""
         end = time.time() + timeout
         while wanted not in data:
             left = end - time.time()
@@ -83,6 +84,16 @@ class Shell:
                 raise AssertionError(f"shell exited while waiting for {wanted!r}, got {data!r}")
             data += chunk
         return data
+
+    def drain(self, seconds):
+        """
+        Waits while reading, like a real terminal window. On macOS tcsetattr(TCSADRAIN / TCSAFLUSH)
+        blocks until all output has been read, so just sleeping here would freeze the shell.
+        """
+        end = time.time() + seconds
+        while (left := end - time.time()) > 0:
+            if select.select([self.fd], [], [], left)[0]:
+                self.unread += os.read(self.fd, 65536)
 
     def send(self, text):
         os.write(self.fd, text.encode())
@@ -295,8 +306,8 @@ def wait_foreground(sh):
     end = time.time() + 5
     while os.tcgetpgrp(sh.fd) == sh.pid:
         assert time.time() < end, "no foreground job"
-        time.sleep(0.02)
-    time.sleep(0.1)
+        sh.drain(0.02)
+    sh.drain(0.2)
 
 
 def test_ctrl_z_fg_bg():
@@ -360,14 +371,14 @@ def test_prompt_survives_child_signals():
     """A child changing state while the prompt is printed used to swallow the prompt."""
     with Shell() as sh:
         for _ in range(25):
-            sh.send("sleep 0.5")
-            sh.read_until(b"sleep 0.5\x1b[0m")
+            sh.send("sleep 1")
+            sh.read_until(b"sleep 1\x1b[0m")
             sh.send("\n")
             wait_foreground(sh)
             sh.send(CTRL_Z)
             sh.read_until(PROMPT)
-            sh.run("bg")
-        time.sleep(0.6)
+            expect_in("Running", sh.run("bg"))
+        sh.drain(1.2)
         sh.run("")
         expect(sh.run("jobs"), "")
 
