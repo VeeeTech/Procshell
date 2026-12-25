@@ -384,21 +384,27 @@ def test_prompt_survives_child_signals():
 
 
 def test_terminal_program_after_stop():
-    """The shell must still work after stopping a program that reads the keyboard."""
+    """
+    A program waiting for the keyboard must go on reading after Ctrl+Z and fg.
+    Not tested with cat: on macOS its read() fails with EINTR when it is resumed, and cat then
+    quits with "Interrupted system call". Python retries the read, as most programs do.
+    """
+    reader = "import sys\nprint('ready', flush=True)\nprint('got', sys.stdin.readline().strip())\n"
     with Shell() as sh:
-        sh.type("cat")
+        with open(os.path.join(sh.home, "reader.py"), "w") as f:
+            f.write(reader)
+        sh.type(f"'{sys.executable}' reader.py")
         sh.send("\n")
-        wait_foreground(sh)
+        sh.read_until(b"ready")
+        sh.drain(0.2)
         sh.send(CTRL_Z)
-        sh.read_until(PROMPT)
+        expect_in("Stopped", sh.clean(sh.read_until(PROMPT)))
         sh.type("fg")
         sh.send("\n")
         wait_foreground(sh)
         sh.send("typed\n")
-        sh.read_until(b"typed\r\ntyped\r\n")
-        sh.send("\x04")
-        sh.read_until(PROMPT)
-        expect(sh.run("echo ok"), "ok")
+        expect_in("got typed", sh.clean(sh.read_until(PROMPT)))
+        check(sh, [("echo $?", "0"), ("jobs", ""), ("echo ok", "ok")])
 
 
 # ---------- tab completion ----------
