@@ -39,6 +39,13 @@
 #define STATUS_SIGNAL_BASE 128        /* a command killed by signal N returns 128 + N */
 #define STATUS_INTERRUPTED (STATUS_SIGNAL_BASE + SIGINT) /* Ctrl+C -> 130 */
 
+#define STATUS_STOPPED (STATUS_SIGNAL_BASE + SIGTSTP)    /* Ctrl+Z */
+
+/* Ctrl+C and Ctrl+Z give up on the rest of the line; an ordinary failure does not */
+#define STOPS_THE_LINE(status) ((status) == STATUS_INTERRUPTED || (status) == STATUS_STOPPED)
+
+#define HISTORY_CAPACITY 500
+
 #define MAX_AI_COMMANDS 512
 #define MAX_AI_QUESTIONS 16
 #define MAX_AI_ATTEMPTS 4
@@ -52,6 +59,9 @@ extern char *procshellHome;               /* folder containing the procshell bin
 extern char *procshellDataDir;            /* ~/.procshell - AI temp files live here */
 extern time_t procshellStartTime;         /* when the shell started (for sysinfo) */
 
+extern int lastExitStatus;                /* $? */
+extern char ***shellEnvironment;          /* the shell's environment variables */
+
 #include "types/parser.h"
 #include "types/ai.h"
 #include "basicHelpers.h"
@@ -63,5 +73,9 @@ extern time_t procshellStartTime;         /* when the shell started (for sysinfo
 #include "forgettingDLL.h"
 #include "aiParser.h"
 #include "mycommands.h"
+#include "alias.h"
+#include "complete.h"
+#include "historyFile.h"
+#include "jobs.h"
 
 #endif

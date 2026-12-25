@@ -161,12 +161,18 @@ bool isGt(Token *input);
 bool isAppend(Token *input);
 
 /**
- * @brief is the given token a delimiter: like ; or && or || or < or >
- *
- * @param token given token
- * @return true
- * @return false
+ * @brief true for a redirection followed by a file name: < > >> 2> 2>>
  */
-bool isDelimiter(Token *token);
+bool isFileRedirect(Token *token);
+
+/**
+ * @brief true for any redirection, including 2>&1 and >&2
+ */
+bool isRedirect(Token *token);
+
+/**
+ * @brief Every command ProcShell implements itself, NULL-terminated (used by which and tab completion)
+ */
+extern const char *shellCommandNames[];
 
 #endif

@@ -93,7 +93,7 @@ int commandSource(char **args, char ***env, char *initialDirectory)
     if (input[0] == '\0' || input[0] == '#') // skip blank lines and comments
       continue;
 
-    VectorToken *tokenVec = getTokens(input, *env);
+    VectorToken *tokenVec = expandAliases(getTokens(input));
     if (tokenVec == NULL)
     {
       fprintf(stderr, "Lexical phase failed\n");
@@ -111,9 +111,10 @@ int commandSource(char **args, char ***env, char *initialDirectory)
     for (size_t i = 0; i < allCommands->commands->size; i++)
     {
       Command *command = allCommands->commands->data[i];
-      if (executeCommand(command, env, initialDirectory) == STATUS_INTERRUPTED)
+      lastExitStatus = executeCommand(command, env, initialDirectory);
+      if (STOPS_THE_LINE(lastExitStatus))
       {
-        interrupted = true; // Ctrl+C stops the whole script
+        interrupted = true; // Ctrl+C or Ctrl+Z stops the whole script
         break;
       }
     }
@@ -618,17 +619,11 @@ int commandWhich(char **args, char **env)
     return -1;
   }
 
-  // if one of these then it's a builtin command
-  const char *builtIns[] = {"cd", "export", "unset", "source", "exit", "quit", "pwd", "echo", "env", "which", "ai",
-                            "help", "display", "show", "makedir", "makefile", "remove", "copy", "move",
-                            "fileinfo", "where", "goto", "trace", "tree", "search", "diskuse", "count", "peek",
-                            "chmode", "makelink", "sysinfo", "procinfo", "signal", "timeit", "history"};
-
-  for (size_t i = 0; i < sizeof(builtIns) / sizeof(builtIns[0]); i++)
+  for (int i = 0; shellCommandNames[i]; i++)
   {
-    if (myStrcmp(builtIns[i], args[1]) == 0)
+    if (myStrcmp(shellCommandNames[i], args[1]) == 0)
     {
-      fprintf(stdout, "%s: shell built-in command\n", builtIns[i]);
+      fprintf(stdout, "%s: shell built-in command\n", shellCommandNames[i]);
       return 0;
     }
   }

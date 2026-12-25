@@ -1,14 +1,26 @@
 # Known bugs
 
-1. Nested quotes / backslashes inside double quotes:
-   `echo "hello 'world \n' world'"` prints `hello 'world n' world'`
-   (bash prints `hello 'world \n' world'`).
-2. Mixed quoting in one word disables variable expansion for the whole word:
-   `echo $HOME'x'` prints `$HOMEx` (bash expands `$HOME`).
-3. No `2>` / `2>&1` (stderr redirection). `cmd 2>&1` treats `&` as "run in background".
-4. No `fg` / `bg` / `jobs` yet. Ctrl+Z is ignored for now.
-5. `~` is not expanded (`cd ~/Desktop` does not work; plain `cd` does go home).
-6. Multi-byte (UTF-8) characters confuse the cursor position in the line editor.
+1. Multi-byte (UTF-8) characters confuse the cursor position in the line editor.
+2. An unquoted variable is always one word: `export L="-a -l"; ls $L` passes a single argument
+   (bash splits it into two). Wildcards inside a variable's value are not expanded either.
+3. `timeit` joins its arguments and parses them again, so quotes inside need a second pair:
+   `timeit "echo 'a  b'"`.
+4. Aliases are replaced when a line is parsed, so one defined on a line works from the next line on
+   (bash does the same).
+
+# Fixed (Dec 2026)
+
+- Quotes and backslashes inside double quotes follow bash rules
+- Mixed quoting in one word (`echo $HOME'x'`) no longer disables expansion
+- `2>`, `2>>`, `2>&1` and `>&2` work, in the order they are written
+- `jobs`, `fg`, `bg` and Ctrl+Z
+- `~` is expanded
+- `export A=1; echo $A` prints the new value (words are expanded when their command runs)
+- `echo ""` passes an empty argument instead of dropping it
+- Redirecting a built-in works (`alias > file`, `cd x 2> file`)
+- `echo a > file b` keeps the `b`
+- The prompt was sometimes lost when a background process changed state while it was printed
+- Buffer overflow when recalling a very long command from history
 
 # Fixed (Oct 2026)
 

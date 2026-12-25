@@ -1,254 +1,365 @@
+#include <glob.h>
 #include "procshell.h"
 
-VectorToken *getTokens(char *input, char **env)
+/*
+ * Words are kept in a "raw" form until the command runs, because their value can depend on
+ * the commands before them (cd src; echo *.c   or   export A=1; echo $A).
+ *
+ * In raw text a backslash always means "the next character is literal". The tokenizer
+ * translates quotes into that form, so quoting works per character, not per word:
+ *   '$HOME'x      ->  \$\H\O\M\Ex
+ *   "$HOME/a b"   ->  ${HOME}\/\a\ \b
+ */
+
+static bool isNameChar(char c)
 {
-  int i = 0;
-  VectorToken *tokenVec = (VectorToken *)malloc(sizeof(VectorToken));
-  if (!tokenVec)
-  {
-    return NULL;
-  }
-  if (initVecToken(tokenVec, 16) == -1)
-  {
-    free(tokenVec);
-    return NULL;
-  }
-
-  Token *currToken = createToken(NULL, 0, false, 1);
-  if (!currToken)
-    goto errorHandle;
-
-  bool isDoubleQuotes = false;
-  bool isSingleQuotes = false;
-  bool isOperator = false;
-  bool isTokenEnd = false;
-  while (true)
-  {
-    if (isTokenEnd || input[i] == '\0')
-    {
-      if (currToken->len > 0)
-      {
-        currToken->isOperator = isOperator;
-
-        Token *expandedToken = expandToken(currToken, isOperator, isDoubleQuotes, isSingleQuotes, env);
-        if (!expandedToken)
-          goto errorHandle;
-
-        if (expandedToken->len > 0 && pushVecToken(tokenVec, expandedToken) == -1)
-        {
-          freeToken(expandedToken);
-          goto errorHandle;
-        }
-        freeToken(currToken); // currToken not needed as replaced by expanded tokens
-        currToken = createToken(NULL, 0, false, 1);
-        if (!currToken)
-          goto errorHandle;
-        isDoubleQuotes = false;
-        isSingleQuotes = false;
-        isOperator = false;
-        isTokenEnd = false;
-      }
-
-      if (input[i] == '\0')
-        break;
-    }
-    if (input[i] == ' ' || input[i] == '\t' || input[i] == '\n' || input[i] == '\r') // whitespace ends a token
-    {
-      isTokenEnd = true;
-      i++;
-    }
-    else if (input[i] == '"' || input[i] == '\'')
-    {
-      // a quote inside a word continues the same word: --msg="a b" is ONE argument
-      char quote = input[i];
-
-      i++; // skip " or '
-      while (input[i] && input[i] != quote)
-      {
-        if (input[i] == '\\')
-        {
-          if (insertInTokenChar(currToken, input[i++]) == -1)
-          {
-            goto errorHandle;
-          }
-          if (!input[i])
-          {
-            fprintf(stderr, "syntax error\n");
-            goto errorHandle;
-          }
-        }
-
-        if (insertInTokenChar(currToken, input[i++]) == -1)
-        {
-          goto errorHandle;
-        }
-      }
-      if (!input[i])
-      {
-        fprintf(stderr, "syntax error expected a %c\n", quote);
-        goto errorHandle;
-      }
-      if (quote == '"')
-        isDoubleQuotes = true;
-      else
-        isSingleQuotes = true;
-
-      i++; // skip " or '
-      isTokenEnd = false;
-    }
-    else if (input[i] == ';' || input[i] == '<')
-    {
-      if (currToken->len > 0) // flush the token
-      {
-        isTokenEnd = true;
-        continue;
-      }
-      if (insertInTokenChar(currToken, input[i++]) == -1)
-      {
-        goto errorHandle;
-      }
-      isOperator = true;
-      isTokenEnd = true;
-    }
-    else if (input[i] == '>' || input[i] == '&' || input[i] == '|')
-    {
-      if (currToken->len > 0) // flush the token
-      {
-        isTokenEnd = true;
-        continue;
-      }
-      if (insertInTokenChar(currToken, input[i++]) == -1)
-      {
-        goto errorHandle;
-      }
-      if (input[i] && input[i] == input[i - 1])
-      {
-        if (insertInTokenChar(currToken, input[i++]) == -1)
-        {
-          goto errorHandle;
-        }
-      }
-      isOperator = true;
-      isTokenEnd = true;
-    }
-    else if (input[i] == '\\' && !input[i + 1])
-    {
-      fprintf(stderr, "syntax error near \\\n");
-      goto errorHandle;
-    }
-    else // all general characters
-    {
-      if (input[i] == '\\')
-      {
-        if (insertInTokenChar(currToken, input[i++]) == -1)
-        {
-          goto errorHandle;
-        }
-        if (!input[i])
-        {
-          fprintf(stderr, "sytnax error expected a '\n");
-          goto errorHandle;
-        }
-      }
-
-      if (insertInTokenChar(currToken, input[i++]) == -1)
-      {
-        goto errorHandle;
-      }
-      isTokenEnd = false;
-    }
-  }
-
-  freeToken(currToken); // at the end redundant token will be created
-  return tokenVec;
-
-errorHandle:
-  freeVecToken(tokenVec);
-  freeToken(currToken);
-  return NULL;
+  return isalnum((unsigned char)c) || c == '_';
 }
 
-Token *expandToken(Token *token, bool isOperator, bool isDQuotes, bool isSQuotes, char **env)
+/*
+ * If text starts a variable ($NAME, ${NAME} or $?), returns its length and sets the name's
+ * position. Returns 0 if the '$' is just a dollar sign.
+ */
+static int variableAt(const char *text, const char **name, int *nameLen)
 {
-
-  (void)isDQuotes;
-  if (!token)
-    return NULL;
-
-  char *input = token->token;
-  Token *expandedToken;
-
-  if (isOperator || isSQuotes) // if it's an operator or is in single quotes then no need for expansion
-  {
-    int len = myStrlen(input);
-    expandedToken = createToken(input, len, isOperator, len);
-    if (!expandedToken)
-      goto errorHandle;
-
-    return expandedToken;
-  }
+  bool braces = text[1] == '{';
+  const char *start = text + (braces ? 2 : 1);
+  int len = 0;
+  if (start[0] == '?')
+    len = 1;
   else
-  {
-    expandedToken = createToken(NULL, 0, false, 1);
-    if (!expandedToken)
-      return NULL;
-  }
+    while (isNameChar(start[len]))
+      len++;
+  if (len == 0 || (braces && start[len] != '}'))
+    return 0;
+  *name = start;
+  *nameLen = len;
+  return (int)(start - text) + len + (braces ? 1 : 0);
+}
 
-  int i = 0;
+static int insertLiteral(Token *token, char c)
+{
+  return insertInTokenChar(token, '\\') == -1 ? -1 : insertInTokenChar(token, c);
+}
 
-  while (input[i])
+/* Copies a quoted section into raw form. Returns the index after the closing quote, or -1. */
+static int readQuoted(const char *input, int i, Token *token)
+{
+  char quote = input[i++];
+  while (input[i] && input[i] != quote)
   {
-    if (input[i] == '\\')
+    if (quote == '"' && input[i] == '\\' && input[i + 1] && strchr("$`\"\\", input[i + 1]))
     {
-      i++;
-      if (insertInTokenChar(expandedToken, input[i++]) == -1)
-      {
-        goto errorHandle;
-      }
+      i++; // inside "" a backslash only escapes these four characters
     }
-    else if (input[i] == '$') // find the enviornment variable related to the given token
+    else if (quote == '"' && input[i] == '$')
     {
-      i++; // skip $
-      if (!(isalnum((unsigned char)input[i]) || input[i] == '_'))
+      const char *name;
+      int nameLen;
+      int len = variableAt(&input[i], &name, &nameLen);
+      if (len > 0)
       {
-        // a lone '$' (e.g. "echo $" or "cost $ 5") is just a dollar sign
-        if (insertInTokenChar(expandedToken, '$') == -1)
-          goto errorHandle;
+        // braces keep "$A"b from being read as $Ab
+        if (insertInTokenStr(token, "${") == -1)
+          return -1;
+        for (int k = 0; k < nameLen; k++)
+          if (insertInTokenChar(token, name[k]) == -1)
+            return -1;
+        if (insertInTokenChar(token, '}') == -1)
+          return -1;
+        i += len;
         continue;
       }
-      char *envKeyStart = &input[i]; // starting pointer of environment variable key
+    }
+    if (insertLiteral(token, input[i++]) == -1)
+      return -1;
+  }
+  if (!input[i])
+  {
+    fprintf(stderr, "syntax error expected a %c\n", quote);
+    return -1;
+  }
+  return i + 1;
+}
 
-      while (isalnum((unsigned char)input[i]) || input[i] == '_') // find the end point of environment variable name
-        i++;
+/* Length of the operator at the start of text, or 0. */
+static int operatorLength(const char *text, bool atWordStart)
+{
+  static const char *operators[] = {"2>&1", "2>>", "2>", "1>&2", ">&2", ">>", "&&", "||", ">", "<", ";", "&", "|"};
+  for (size_t i = 0; i < sizeof(operators) / sizeof(operators[0]); i++)
+  {
+    size_t len = strlen(operators[i]);
+    if (isdigit((unsigned char)operators[i][0]) && !atWordStart) // file2>x is the word "file2", then >
+      continue;
+    if (strncmp(text, operators[i], len) == 0)
+      return (int)len;
+  }
+  return 0;
+}
 
-      char lastChar = input[i]; // store the last character so that we can replace it back
-      input[i] = '\0';          // after finding the enviornment variable we can subsitute back the input[i] = lastChar
+static int finishWord(VectorToken *tokens, Token **current)
+{
+  if ((*current)->len == 0 && !(*current)->isQuoted)
+    return 0;
+  if (pushVecToken(tokens, *current) == -1)
+    return -1;
+  *current = createToken(NULL, 0, false, 8);
+  return *current ? 0 : -1;
+}
 
-      char *envVal = myGetenv(envKeyStart, env);
-      if (insertInTokenStr(expandedToken, envVal) == -1)
+VectorToken *getTokens(const char *input)
+{
+  VectorToken *tokens = malloc(sizeof(VectorToken));
+  if (!tokens)
+    return NULL;
+  if (initVecToken(tokens, 16) == -1)
+  {
+    free(tokens);
+    return NULL;
+  }
+  Token *current = createToken(NULL, 0, false, 8);
+  if (!current)
+    goto errorHandle;
+
+  int i = 0;
+  while (input[i])
+  {
+    char c = input[i];
+    int operatorLen;
+    if (c == ' ' || c == '\t' || c == '\n' || c == '\r') // whitespace ends a word
+    {
+      if (finishWord(tokens, &current) == -1)
+        goto errorHandle;
+      i++;
+    }
+    else if (c == '"' || c == '\'')
+    {
+      // a quote inside a word continues the same word: --msg="a b" is ONE argument
+      current->isQuoted = true;
+      i = readQuoted(input, i, current);
+      if (i == -1)
+        goto errorHandle;
+    }
+    else if (c == '\\')
+    {
+      if (!input[i + 1])
       {
+        fprintf(stderr, "syntax error near \\\n");
         goto errorHandle;
       }
-
-      input[i] = lastChar;
-      free(envVal);
+      if (insertLiteral(current, input[i + 1]) == -1)
+        goto errorHandle;
+      i += 2;
+    }
+    else if ((operatorLen = operatorLength(&input[i], current->len == 0 && !current->isQuoted)) > 0)
+    {
+      if (finishWord(tokens, &current) == -1)
+        goto errorHandle;
+      Token *operator = createToken((char *)&input[i], operatorLen, true, operatorLen);
+      if (!operator || pushVecToken(tokens, operator) == -1)
+      {
+        freeToken(operator);
+        goto errorHandle;
+      }
+      i += operatorLen;
     }
     else
     {
-      // general characters
-      if (insertInTokenChar(expandedToken, input[i++]) == -1)
-      {
+      if (insertInTokenChar(current, c) == -1)
         goto errorHandle;
+      i++;
+    }
+  }
+  if (finishWord(tokens, &current) == -1)
+    goto errorHandle;
+
+  freeToken(current);
+  return tokens;
+
+errorHandle:
+  freeVecToken(tokens);
+  freeToken(current);
+  return NULL;
+}
+
+/* Adds text to the word, and to the glob pattern with its special characters switched off. */
+static int insertExpanded(Token *word, Token *pattern, const char *text, int len)
+{
+  for (int i = 0; i < len; i++)
+  {
+    if (insertInTokenChar(word, text[i]) == -1)
+      return -1;
+    if (strchr("*?[]\\", text[i]) && insertInTokenChar(pattern, '\\') == -1)
+      return -1;
+    if (insertInTokenChar(pattern, text[i]) == -1)
+      return -1;
+  }
+  return 0;
+}
+
+Token *expandToken(const Token *token, char **env, Token **patternOut)
+{
+  const char *raw = token->token;
+  bool hasWildcard = false;
+  Token *word = createToken(NULL, 0, false, 8);
+  Token *pattern = createToken(NULL, 0, false, 8);
+  if (!word || !pattern)
+    goto errorHandle;
+  word->isQuoted = token->isQuoted;
+
+  int i = 0;
+  if (raw[0] == '~' && (raw[1] == '/' || raw[1] == '\0')) // ~ and ~/folder
+  {
+    char *home = myGetenv("HOME", env);
+    int status = insertExpanded(word, pattern, home ? home : "~", home ? myStrlen(home) : 1);
+    free(home);
+    if (status == -1)
+      goto errorHandle;
+    i = 1;
+  }
+
+  while (raw[i])
+  {
+    const char *name;
+    int nameLen, variableLen;
+    if (raw[i] == '\\' && raw[i + 1])
+    {
+      if (insertExpanded(word, pattern, &raw[i + 1], 1) == -1)
+        goto errorHandle;
+      i += 2;
+    }
+    else if (raw[i] == '$' && (variableLen = variableAt(&raw[i], &name, &nameLen)) > 0)
+    {
+      char *value;
+      if (name[0] == '?')
+      {
+        char number[16];
+        snprintf(number, sizeof(number), "%d", lastExitStatus);
+        value = strdup(number);
       }
+      else
+      {
+        char *key = strndup(name, nameLen);
+        value = key ? myGetenv(key, env) : NULL;
+        free(key);
+      }
+      int status = value ? insertExpanded(word, pattern, value, myStrlen(value)) : 0;
+      free(value);
+      if (status == -1)
+        goto errorHandle;
+      i += variableLen;
+    }
+    else if (strchr("*?[]", raw[i])) // an unquoted wildcard
+    {
+      if (raw[i] != ']')
+        hasWildcard = true;
+      if (insertInTokenChar(word, raw[i]) == -1 || insertInTokenChar(pattern, raw[i]) == -1)
+        goto errorHandle;
+      i++;
+    }
+    else
+    {
+      if (insertExpanded(word, pattern, &raw[i], 1) == -1)
+        goto errorHandle;
+      i++;
     }
   }
 
-  return expandedToken;
+  if (patternOut && hasWildcard)
+    *patternOut = pattern;
+  else
+    freeToken(pattern);
+  return word;
 
 errorHandle:
-  freeToken(expandedToken);
-
+  freeToken(word);
+  freeToken(pattern);
   return NULL;
+}
+
+/* Adds every file that matches the pattern. Returns how many were added, or -1. */
+static int pushMatches(VectorToken *out, const char *pattern)
+{
+  glob_t found;
+  if (glob(pattern, 0, NULL, &found) != 0)
+    return 0;
+  int added = 0;
+  for (size_t i = 0; i < found.gl_pathc && added != -1; i++)
+  {
+    int len = myStrlen(found.gl_pathv[i]);
+    Token *match = createToken(found.gl_pathv[i], len, false, len);
+    if (!match || pushVecToken(out, match) == -1)
+    {
+      freeToken(match);
+      added = -1;
+    }
+    else
+      added++;
+  }
+  globfree(&found);
+  return added;
+}
+
+int expandComponent(PipelineComponent *pc, char **env)
+{
+  VectorToken *out = malloc(sizeof(VectorToken));
+  if (!out)
+    return -1;
+  if (initVecToken(out, 8) == -1)
+  {
+    free(out);
+    return -1;
+  }
+
+  bool wildcards = true;
+  for (size_t i = 0; i < pc->tokens->size; i++)
+  {
+    Token *token = pc->tokens->data[i];
+    if (token->isOperator)
+    {
+      Token *copy = copyToken(token);
+      if (!copy || pushVecToken(out, copy) == -1)
+      {
+        freeToken(copy);
+        goto errorHandle;
+      }
+      continue;
+    }
+
+    Token *pattern = NULL;
+    Token *word = expandToken(token, env, &pattern);
+    if (!word)
+      goto errorHandle;
+    bool isRedirectTarget = i > 0 && isFileRedirect(pc->tokens->data[i - 1]);
+
+    int matches = 0;
+    if (pattern && wildcards && !isRedirectTarget)
+      matches = pushMatches(out, pattern->token);
+    freeToken(pattern);
+
+    // like bash: no match keeps the word as typed, an empty unquoted variable disappears
+    bool keep = matches == 0 && (word->len > 0 || word->isQuoted || isRedirectTarget);
+    if (matches == -1 || (keep && pushVecToken(out, word) == -1))
+    {
+      freeToken(word);
+      goto errorHandle;
+    }
+    if (!keep)
+      freeToken(word);
+
+    // "ai what is *.c" is a sentence, and timeit parses its command line again by itself
+    if (i == 0 && out->size == 1 &&
+        (strcmp(out->data[0]->token, "ai") == 0 || strcmp(out->data[0]->token, "timeit") == 0))
+      wildcards = false;
+  }
+
+  freeVecToken(pc->tokens);
+  pc->tokens = out;
+  return 0;
+
+errorHandle:
+  freeVecToken(out);
+  return -1;
 }
 
 Commands *splitCommands(VectorToken *tokenVec)
@@ -268,10 +379,10 @@ Commands *splitCommands(VectorToken *tokenVec)
   {
     Token *token = allTokens[i];
 
-    if (isLt(token) || isGt(token) || isAppend(token))
+    if (isRedirect(token))
     {
       Token *nextToken = allTokens[i + 1];
-      if (!pc || nextToken == NULL || isDelimiter(nextToken))
+      if (!pc || (isFileRedirect(token) && (nextToken == NULL || nextToken->isOperator)))
       {
         // if first token or next commnad is not a file then throw an error
         fprintf(stderr, "error near %s\n", token->token);
@@ -401,13 +512,7 @@ Commands *splitCommands(VectorToken *tokenVec)
         goto errorHandler;
     }
 
-    if (isLt(token))
-      pc->isLt = true;
-    if (isGt(token) || isAppend(token))
-      pc->isGt = true;
-
-    int copyTokenLen = myStrlen(token->token);
-    Token *newToken = createToken(token->token, copyTokenLen, token->isOperator, copyTokenLen);
+    Token *newToken = copyToken(token);
     if (!newToken)
     {
       fprintf(stdout, "new token creation failed\n");
@@ -457,28 +562,6 @@ Commands *splitCommands(VectorToken *tokenVec)
       goto errorHandler;
     }
   }
-
-  /* for (int i = 0; i < ac->commands->size; i++)
-  {
-    Command *currCommand = ac->commands->data[i];
-
-    for (int j = 0; j < currCommand->pipelines->size; j++)
-    {
-      Pipeline *currPipeline = currCommand->pipelines->data[j];
-      for (int k = 0; k < currPipeline->components->size; k++)
-      {
-        PipelineComponent *currPipelineComp = currPipeline->components->data[k];
-        for (int m = 0; m < currPipelineComp->tokens->size; m++)
-        {
-          printf("'%s' ", currPipelineComp->tokens->data[m]->token);
-        }
-        printf("\n-- Lt: %d Gt: %d\n", currPipelineComp->isLt, currPipelineComp->isGt);
-      }
-      printf("Separator: %d\n", currPipeline->separator);
-      printf("----\n");
-    }
-    printf("--------\n");
-  } */
 
   return ac;
 

@@ -362,7 +362,7 @@ int commandHistory(char **args)
     pid_t n;
     if (!parsePid(args[1], &n))
     {
-      fprintf(stderr, "usage: history [n]\n");
+      fprintf(stderr, "usage: history [n | -c]\n");
       return 1;
     }
     show = MIN(show, (int)n);
@@ -408,7 +408,7 @@ int commandTimeit(char **args, char ***env, char *initialDirectory)
       strcat(line, " ");
   }
 
-  VectorToken *tokens = getTokens(line, *env);
+  VectorToken *tokens = expandAliases(getTokens(line));
   free(line);
   if (!tokens)
     return 1;
@@ -426,7 +426,8 @@ int commandTimeit(char **args, char ***env, char *initialDirectory)
   for (size_t i = 0; i < commands->commands->size; i++)
   {
     status = executeCommand(commands->commands->data[i], env, initialDirectory);
-    if (status == STATUS_INTERRUPTED)
+    lastExitStatus = status;
+    if (STOPS_THE_LINE(status))
       break;
   }
   freeCommands(commands);

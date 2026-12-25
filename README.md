@@ -66,9 +66,15 @@ $ cd demo
 | Pipelines | `ls \| grep c \| wc -l` |
 | Redirection | `sort < in.txt > out.txt`, `echo hi >> log.txt` |
 | Conditional chaining (bash rules) | `make && ./app \|\| echo failed`, `a ; b` |
-| Background jobs | `sleep 10 &` |
+| stderr redirection | `make 2> errors.txt`, `make 2>&1 \| peek`, `>&2` |
+| Wildcards | `echo *.c`, `ls src/?ain.c`, `show [ab].txt` |
+| Job control | `sleep 10 &`, Ctrl+Z, `jobs`, `fg %1`, `bg %1` |
 | Ctrl+C stops only the running job | the shell itself never dies |
-| Environment variables | `export NAME=value`, `echo $NAME`, `unset NAME` |
+| Variables | `export NAME=value`, `echo $NAME ${NAME}`, `echo $?`, `unset NAME`, `~` |
+| Aliases | `alias ll='display -a'`, `unalias ll` |
+| Startup file | `~/.procshellrc` runs when the shell starts (aliases, exports, …) |
+| Saved history | kept in `~/.procshell/history`; a line starting with a space is not saved, `history -c` clears it |
+| Tab completion | commands, aliases and file names; press Tab again to list the choices |
 | Run a script | `source script.txt` |
 | Own line editor | ↑ ↓ history, ← → cursor, backspace, Ctrl+W |
 
@@ -107,18 +113,29 @@ Implemented in [`src/oscommands.c`](src/oscommands.c).
 | `sysinfo` | OS, architecture, CPUs, physical memory, page size, load average, shell uptime | `uname`, `sysconf`, `getloadavg`, `getrlimit` |
 | `procinfo [pid]` | PID, parent, process group, session, terminal ownership, nice value, umask, resource limits | `getpgid`, `getsid`, `tcgetpgrp`, `getpriority`, `getrlimit` |
 | `signal [-g] <pid> <sig>` | send `stop`, `cont`, `term`, `kill`, … to a process or a whole job (`signal -l` lists them) | `kill` |
-| `history [n]` | numbered command history | history linked list |
+| `history [n \| -c]` | numbered command history, `-c` clears it | history linked list |
+| `jobs` | background and paused jobs with their process group and state | `SIGCHLD` + `waitpid` |
+| `fg [%n]` | continue a job in the foreground | `tcsetpgrp`, `kill(SIGCONT)`, `waitpid(WUNTRACED)` |
+| `bg [%n]` | continue a paused job in the background | `kill(SIGCONT)` |
 
-Pausing and resuming a background job:
+Job control:
 ```text
-$ sleep 60 &
-Process Group: 4417
-$ signal -g 4417 stop          # every process of the job is now stopped (state T)
-sent SIGSTOP (19) to process group 4417
-$ procinfo 4417
-  Process group    4417  (group leader)
-  Has terminal     no (background)
-$ signal -g 4417 cont          # running again
+$ sleep 60
+^Z
+[1]+  Stopped              sleep 60
+$ bg
+[1]+  Running              sleep 60
+$ sleep 90 &
+[2] 4420
+$ jobs
+[1]-  4417     Running              sleep 60
+[2]+  4420     Running              sleep 90 &
+$ fg %1                        # back in the foreground, Ctrl+C works on it again
+sleep 60
+```
+
+Measuring a command:
+```text
 $ timeit "seq 1 200000 | sort -r > /dev/null"
 ─── timeit ───────────────────────
   real time         0.047 s
@@ -149,9 +166,12 @@ $ ai create a folder named demo, write a C hello world in it, then compile and r
 - **Process groups and terminal control.** Each job gets its own process group (`setpgid` from both parent and child, avoiding the classic race) and is handed the terminal with `tcsetpgrp`, so Ctrl+C reaches the job and never the shell.
 - **A real race condition, found and fixed.** The `SIGCHLD` handler could reap a foreground child before the shell's own `wait`, silently losing exit statuses (`false && echo yes` sometimes printed `yes`). Fixed by blocking `SIGCHLD` with `sigprocmask` while a pipeline runs and restoring the original mask in children before `execve`. Verified across 40 repeated runs.
 - **bash-compatible chaining.** `&&`/`||` skip a pipeline rather than abort the chain, so `false && a || b` runs `b`; a failing command does not stop a `;` list, but Ctrl+C (exit 130) does.
+- **Job control on a signal-safe table.** The `SIGCHLD` handler records every exit, stop and continue; the shell only edits the job table while `SIGCHLD` is blocked, and a new job is registered before the handler can hear about it.
+- **Late expansion.** Words stay in raw form until their command runs, so `cd src; echo *.c` and `export A=1; echo $A` see the new state. Quoting is tracked per character, not per word.
 - **Whole-job signalling.** Every process of a background job joins the job's process group, so `signal -g <pgid> stop` pauses the entire job, exactly like job control in a real shell.
 - **Per-command resource accounting** with `wait4` (`ru_utime`, `ru_stime`, `ru_maxrss`, handled for both Linux and macOS units).
 - **Raw-mode line editor** with line-wrap-aware cursor movement and a fixed-size doubly linked list for history.
+- **Automated tests.** `make test` drives the real shell through a pseudo-terminal, including Ctrl+Z, Ctrl+C and Tab.
 - **Clean build** with `-Wall -Wextra` and no warnings.
 
 ---
@@ -160,8 +180,9 @@ $ ai create a folder named demo, write a C hello world in it, then compile and r
 
 ```text
 keystrokes ──► line editor (termios raw mode)
-           ──► tokenizer  ($VAR expansion, quotes, operators)
+           ──► tokenizer  (quotes, operators) ──► aliases
            ──► command tree   Commands ▸ Command ▸ Pipeline ▸ Component ▸ Token
+           ──► expansion  (~, $VAR, $?, wildcards)
            ──► dispatch
                  ├─ built-in (cd, export, …)      runs in the shell, no fork
                  ├─ own command (display, …)      fork → our C code
@@ -175,10 +196,11 @@ keystrokes ──► line editor (termios raw mode)
 |---|---|
 | Process creation | `fork`, `execve` |
 | Waiting, exit status, zombie reaping | `wait4`, `waitpid`, `SIGCHLD` handler |
+| Job control (stop / continue) | `WUNTRACED`, `WCONTINUED`, `SIGTSTP`, `SIGCONT` |
 | Inter-process communication | `pipe` |
 | File descriptors and redirection | `open`, `dup2`, `close` |
 | Process groups and terminal control | `setpgid`, `tcsetpgrp`, `getpgrp` |
-| Signals | `sigaction` (`SIGINT`, `SIGCHLD`, `SIGWINCH`), `kill` for `signal`, `SIGTTOU` / `SIGTSTP` ignored |
+| Signals | `sigaction` (`SIGINT`, `SIGCHLD`, `SIGWINCH`), `kill` for `signal`, `SIGTTOU` / `SIGTSTP` ignored by the shell, restored in children |
 | Process attributes and limits | `getpgid`, `getsid`, `getpriority`, `getrlimit`, `umask` |
 | System information | `uname`, `sysconf`, `getloadavg` |
 | Synchronization | `sigprocmask` |
@@ -200,7 +222,7 @@ make
 ./procshell
 ```
 
-`make re` rebuilds from scratch. Type `help` inside the shell for the command list, `exit` to leave.
+`make re` rebuilds from scratch, `make test` runs the test suite (needs Python 3). Type `help` inside the shell for the command list, `exit` to leave.
 
 ### Enabling the AI command
 ```bash
@@ -219,8 +241,12 @@ procshell/
 ├── src/
 │   ├── main.c           start-up, signal setup, main loop
 │   ├── input.c          raw-mode line editor and history keys
-│   ├── parser.c         tokenizer, $VAR expansion, command tree
+│   ├── complete.c       tab completion
+│   ├── historyFile.c    saved history
+│   ├── parser.c         tokenizer, $VAR and wildcard expansion, command tree
+│   ├── alias.c          alias, unalias
 │   ├── executor.c       fork / exec / wait, pipes, redirection, process groups, trace points
+│   ├── jobs.c           job table, jobs, fg, bg
 │   ├── builtins.c       cd, export, unset, source, echo, which, env, ai
 │   ├── mycommands.c     file commands (display, tree, diskuse, …) and trace mode
 │   ├── oscommands.c     sysinfo, procinfo, signal, timeit, history
@@ -230,7 +256,7 @@ procshell/
 ├── include/             headers (include/types/ holds the data structures)
 ├── ai/interface.py      LLM client (Groq, Gemini fallback)
 ├── docs/                diagrams, known issues
-├── tests/               test cases
+├── tests/               run_tests.py (make test) and manual cases
 └── Makefile
 ```
 
@@ -249,10 +275,12 @@ ProcShell was built as a two-person project with an even split of the work.
 
 ## Roadmap
 
-- [ ] Job control: `jobs`, `fg`, `bg` and Ctrl+Z — background jobs can already be paused and resumed with `signal -g <pgid> stop|cont`
-- [ ] Persistent history across sessions, `alias`, wildcard globbing (`*.c`), tab completion
-- [ ] stderr redirection (`2>`, `2>&1`) and full bash quoting rules
-- [ ] Automated test suite
+- [x] Job control: `jobs`, `fg`, `bg` and Ctrl+Z
+- [x] Saved history, `alias`, wildcards, tab completion
+- [x] stderr redirection (`2>`, `2>&1`) and per-character quoting
+- [x] Automated test suite
+- [ ] Command substitution `$(...)` and here-documents `<<`
+- [ ] History search (Ctrl+R)
 - [ ] AI: `why` to explain the last failure; a C-side safety check on generated commands
 
 Known limitations are tracked in [`docs/bugs.md`](docs/bugs.md).
