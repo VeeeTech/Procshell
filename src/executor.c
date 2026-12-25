@@ -55,7 +55,8 @@ int executeAllPipelines(Command *command, char ***env, char *initialDirectory, i
     }
 
     last = executePipeline(command->pipelines->data[i], env, initialDirectory, command->isBackground);
-    if (last == STATUS_INTERRUPTED) // Ctrl+C stops the rest of the chain
+    lastExitStatus = last;    // so that  false || echo $?  prints 1
+    if (STOPS_THE_LINE(last)) // Ctrl+C or Ctrl+Z stops the rest of the chain
       break;
   }
 
@@ -63,15 +64,71 @@ int executeAllPipelines(Command *command, char ***env, char *initialDirectory, i
   return last;
 }
 
+/* Adds a word to a job description, without the backslashes of the raw form. */
+static void appendWord(Token *text, const Token *word)
+{
+  if (text->len > 0)
+    insertInTokenChar(text, ' ');
+  for (int i = 0; i < word->len; i++)
+  {
+    if (word->token[i] == '\\' && !word->isOperator && word->token[i + 1])
+      i++;
+    insertInTokenChar(text, word->token[i]);
+  }
+}
+
+static void appendPipeline(Token *text, const Pipeline *pipeline)
+{
+  for (size_t i = 0; i < pipeline->components->size; i++)
+  {
+    if (i > 0)
+      insertInTokenStr(text, " |");
+    VectorToken *tokens = pipeline->components->data[i]->tokens;
+    for (size_t j = 0; j < tokens->size; j++)
+      appendWord(text, tokens->data[j]);
+  }
+}
+
+/* The command as text, for the job list. Free with freeToken(). */
+static Token *describePipeline(const Pipeline *pipeline)
+{
+  Token *text = createToken(NULL, 0, false, 32);
+  if (text)
+    appendPipeline(text, pipeline);
+  return text;
+}
+
+static Token *describeCommand(const Command *command)
+{
+  Token *text = createToken(NULL, 0, false, 32);
+  for (size_t i = 0; text && i < command->pipelines->size; i++)
+  {
+    appendPipeline(text, command->pipelines->data[i]);
+    if (i + 1 < command->pipelines->size)
+      insertInTokenStr(text, command->pipelines->data[i]->separator == AND ? " &&" : " ||");
+  }
+  if (text)
+    insertInTokenStr(text, " &");
+  return text;
+}
+
 int executeCommand(Command *command, char ***env, char *initialDirectory)
 {
   int laststatus = 0;
   if (command->isBackground)
   {
+    // the child must be in the job table before the SIGCHLD handler can hear about it
+    sigset_t chldMask, prevMask;
+    sigemptyset(&chldMask);
+    sigaddset(&chldMask, SIGCHLD);
+    sigprocmask(SIG_BLOCK, &chldMask, &prevMask);
+
+    fflush(stdout);
     pid_t backgroundShell = fork();
     if (backgroundShell == -1)
     {
       perror("fork");
+      sigprocmask(SIG_SETMASK, &prevMask, NULL);
       return STATUS_FAILURE;
     }
 
@@ -82,12 +139,12 @@ int executeCommand(Command *command, char ***env, char *initialDirectory)
       // reset the signals for the child terminal
       signal(SIGCHLD, SIG_DFL);
       signal(SIGINT, SIG_DFL);
+      signal(SIGTSTP, SIG_DFL); // so Ctrl+Z works after "fg"
+      sigprocmask(SIG_SETMASK, &prevMask, NULL);
 
       // executes all the pipelines
       executeAllPipelines(command, env, initialDirectory, &laststatus);
 
-      // ideally should be in parent shell but...
-      printf("Background process exit: %d\n", laststatus);
       fflush(stdout);
       _exit(laststatus);
     }
@@ -97,8 +154,13 @@ int executeCommand(Command *command, char ***env, char *initialDirectory)
       setpgid(backgroundShell, backgroundShell);
       traceLog("fork", "background job: child %d in its own process group %d (shell does not wait)", backgroundShell, backgroundShell);
 
-      printf("Process Group: %d\n", backgroundShell);
+      Token *text = describeCommand(command);
+      int job = addJob(backgroundShell, &backgroundShell, 1, text ? text->token : NULL, -1);
+      freeToken(text);
+      if (job != -1)
+        printf("[%d] %d\n", job, backgroundShell);
       fflush(stdout);
+      sigprocmask(SIG_SETMASK, &prevMask, NULL);
       return 0;
     }
   }
@@ -115,6 +177,9 @@ static void reclaimTerminal(bool isBackground)
   tcsetpgrp(STDIN_FILENO, getpgrp());
   enableRawMode();
 }
+
+/* Exit status of the last builtin that ran inside the shell (fg returns the status of its job). */
+static int builtinStatus = 0;
 
 int executePipeline(Pipeline *pipeline, char ***env, char *initialDirectory, bool isBackground)
 {
@@ -133,6 +198,26 @@ int executePipeline(Pipeline *pipeline, char ***env, char *initialDirectory, boo
   struct timespec startTime;
   clock_gettime(CLOCK_MONOTONIC, &startTime);
 
+  // the job list shows the command as typed, so describe it before expanding it
+  Token *jobText = isBackground ? NULL : describePipeline(pipeline);
+  for (int i = 0; i < pipelineComponentCount; i++)
+  {
+    PipelineComponent *pc = pipeline->components->data[i];
+    if (expandComponent(pc, *env) == -1)
+    {
+      freeToken(jobText);
+      return STATUS_FAILURE;
+    }
+    if (pc->tokens->size == 0 || pc->tokens->data[0]->isOperator) // e.g. a line with only an unset $VAR
+    {
+      freeToken(jobText);
+      if (pipelineComponentCount == 1 && pc->tokens->size == 0)
+        return 0;
+      fprintf(stderr, "procshell: empty command\n");
+      return STATUS_FAILURE;
+    }
+  }
+
   // builtins that change shell state (cd, export, ...) and ai can't be part of a pipe
   PipelineComponent *first = pipeline->components->data[0];
   char *firstCommand = first->tokens->data[0]->token;
@@ -142,6 +227,7 @@ int executePipeline(Pipeline *pipeline, char ***env, char *initialDirectory, boo
       fprintf(stderr, "timeit: put a pipeline in quotes, e.g. timeit \"ls | wc -l\"\n");
     else
       fprintf(stderr, "%s: cannot be used in a pipeline\n", firstCommand);
+    freeToken(jobText);
     return STATUS_FAILURE;
   }
 
@@ -162,6 +248,7 @@ int executePipeline(Pipeline *pipeline, char ***env, char *initialDirectory, boo
     {
       perror("pipe");
       closePipes(fds, i);
+      freeToken(jobText);
       sigprocmask(SIG_SETMASK, &prevMask, NULL);
       return STATUS_FAILURE;
     }
@@ -170,6 +257,7 @@ int executePipeline(Pipeline *pipeline, char ***env, char *initialDirectory, boo
 
   // A background job already has its own process group (its subshell): every process of the job
   // joins it, so one signal to that group (signal -g <pgid> stop) reaches the whole job.
+  builtinStatus = 0;
   int processGroup = isBackground ? (int)getpgrp() : INT_MIN;
   for (int i = 0; i < pipelineComponentCount; i++)
   {
@@ -190,8 +278,9 @@ int executePipeline(Pipeline *pipeline, char ***env, char *initialDirectory, boo
           while (waitpid(pids[j], NULL, 0) == -1 && errno == EINTR)
             ;
       reclaimTerminal(isBackground);
+      freeToken(jobText);
       sigprocmask(SIG_SETMASK, &prevMask, NULL);
-      return STATUS_FAILURE;
+      return builtinStatus > 0 ? builtinStatus : STATUS_FAILURE;
     }
   }
 
@@ -211,11 +300,19 @@ int executePipeline(Pipeline *pipeline, char ***env, char *initialDirectory, boo
     int s;
     struct rusage usage;
     // wait4 = waitpid + the child's CPU time and memory usage
-    while ((w = wait4(pids[j], &s, 0, &usage)) == -1 && errno == EINTR)
+    while ((w = wait4(pids[j], &s, isBackground ? 0 : WUNTRACED, &usage)) == -1 && errno == EINTR)
       ;
     if (w == pids[j])
     {
       const char *name = pipeline->components->data[j]->tokens->data[0]->token;
+      if (WIFSTOPPED(s)) // Ctrl+Z: the processes still alive become a stopped job
+      {
+        write(STDOUT_FILENO, "\n", 1);
+        traceLog("signal", "child %d (%s) was stopped by signal %d - use fg or bg to continue it", w, name, WSTOPSIG(s));
+        addJob(processGroup, &pids[j], pipelineComponentCount - j, jobText ? jobText->token : NULL, 0);
+        lastStatus = STATUS_STOPPED;
+        break;
+      }
       waitedChildren++;
       userSeconds += timevalSeconds(usage.ru_utime);
       systemSeconds += timevalSeconds(usage.ru_stime);
@@ -235,6 +332,7 @@ int executePipeline(Pipeline *pipeline, char ***env, char *initialDirectory, boo
     }
   }
 
+  freeToken(jobText);
   reclaimTerminal(isBackground);
   if (!isBackground && processGroup != INT_MIN)
     traceLog("terminal", "terminal returned to the shell (process group %d)", (int)getpgrp());
@@ -258,77 +356,131 @@ int executePipeline(Pipeline *pipeline, char ***env, char *initialDirectory, boo
   return lastStatus;
 }
 
-int executePipelineComponent(PipelineComponent *pc, char ***env, int fds[][2], int pipeCount, int i, int pids[], char *initialDirectory, int *processGroup, bool isBackground)
+/* One dup2() to make in the child: source becomes target. */
+typedef struct
+{
+  int target;
+  int source;
+  bool opened; // source is a file we opened, so we also close it
+} Redirection;
+
+static void closeRedirections(Redirection *redirections, int count)
+{
+  for (int i = 0; i < count; i++)
+    if (redirections[i].opened)
+      close(redirections[i].source);
+}
+
+/*
+ * Copies the words of a command into args and opens the files of its redirections.
+ * *count is always the number of valid entries, so the caller can close them.
+ */
+static int openRedirections(PipelineComponent *pc, char **args, Redirection *redirections, int *count)
 {
   Token **tokens = pc->tokens->data;
-  int tokensLen = pc->tokens->size;
-  int commandCount = pipeCount + 1;
+  int argCount = 0;
+  args[0] = NULL;
+  for (size_t i = 0; i < pc->tokens->size; i++)
+  {
+    if (!tokens[i]->isOperator)
+    {
+      args[argCount++] = tokens[i]->token;
+      args[argCount] = NULL;
+      continue;
+    }
 
-  char *infile = NULL;
-  char *outfile = NULL;
-  int commandEnd = tokensLen;
-  // from the given pipeline component find it's infile or outfile if any
-  bool isAppendOutputFile = findInOutFileAndCommandEnd(pc, &infile, &outfile, &commandEnd);
+    const char *op = tokens[i]->token;
+    if (!isFileRedirect(tokens[i])) // 2>&1 or >&2
+    {
+      bool errorToOutput = strcmp(op, "2>&1") == 0;
+      redirections[(*count)++] = errorToOutput ? (Redirection){STDERR_FILENO, STDOUT_FILENO, false}
+                                               : (Redirection){STDOUT_FILENO, STDERR_FILENO, false};
+      traceLog("redirect", "%s", errorToOutput ? "stderr (fd 2) will go wherever stdout (fd 1) goes"
+                                               : "stdout (fd 1) will go wherever stderr (fd 2) goes");
+      continue;
+    }
+
+    const char *file = tokens[++i]->token;
+    bool append = strstr(op, ">>") != NULL;
+    int target = op[0] == '<' ? STDIN_FILENO : op[0] == '2' ? STDERR_FILENO : STDOUT_FILENO;
+    int flags = target == STDIN_FILENO ? O_RDONLY : O_WRONLY | O_CREAT | (append ? O_APPEND : O_TRUNC);
+    int fd = open(file, flags | O_CLOEXEC, 0666);
+    if (fd == -1)
+    {
+      perror(file);
+      return -1;
+    }
+    redirections[(*count)++] = (Redirection){target, fd, true};
+    traceLog("redirect", "opened %s as fd %d%s -> will become %s (fd %d)", file, fd,
+             target == STDIN_FILENO ? "" : append ? " (append)" : " (overwrite)",
+             target == STDIN_FILENO ? "stdin" : target == STDOUT_FILENO ? "stdout" : "stderr", target);
+  }
+  return 0;
+}
+
+/* "history -c" changes the shell's own list, so it can't run in a child like plain "history" */
+static bool isHistoryClear(char **args)
+{
+  return strcmp(args[0], "history") == 0 && args[1] && strcmp(args[1], "-c") == 0;
+}
+
+int executePipelineComponent(PipelineComponent *pc, char ***env, int fds[][2], int pipeCount, int i, int pids[], char *initialDirectory, int *processGroup, bool isBackground)
+{
+  int commandCount = pipeCount + 1;
   int parentRetValue = 0;
   fflush(stdout);
 
-  int infilefd = -1;
-  int outfilefd = -1;
-  if (infile)
-  {
-    infilefd = open(infile, O_RDONLY);
-    if (infilefd == -1)
-    {
-      perror(infile);
-      parentRetValue = -1;
-      goto closeFiles;
-    }
-    traceLog("redirect", "opened %s as fd %d -> will become stdin (fd 0)", infile, infilefd);
-  }
-  if (outfile)
-  {
-    int fileOpenMode = isAppendOutputFile ? O_WRONLY | O_CREAT | O_APPEND : O_WRONLY | O_CREAT | O_TRUNC;
-    outfilefd = open(outfile, fileOpenMode, 0666);
-    if (outfilefd == -1)
-    {
-      perror(outfile);
-      parentRetValue = -1;
-      goto closeFiles;
-    }
-    traceLog("redirect", "opened %s as fd %d (%s) -> will become stdout (fd 1)", outfile, outfilefd,
-             isAppendOutputFile ? "append" : "overwrite");
-  }
-
-  // get the args in the pipeline component to give to execve
-  char **args = malloc(sizeof(char *) * (commandEnd + 1));
-  if (!args)
+  // split the tokens into the arguments for execve and the redirections
+  char **args = malloc(sizeof(char *) * (pc->tokens->size + 1));
+  Redirection *redirections = malloc(sizeof(Redirection) * (pc->tokens->size + 1));
+  int redirectionCount = 0;
+  if (!args || !redirections)
   {
     parentRetValue = -1;
-    goto closeFiles;
+    goto cleanUp;
   }
-
-  for (int k = 0; k < commandEnd; k++)
+  if (openRedirections(pc, args, redirections, &redirectionCount) == -1)
   {
-    args[k] = tokens[k]->token;
+    parentRetValue = -1;
+    goto cleanUp;
   }
-  args[commandEnd] = NULL;
 
   // if it's the only builtin then execute it. no need to fork
-  if (i == 0 && isBuiltin(args[0]))
+  if (i == 0 && (isBuiltin(args[0]) || (pipeCount == 0 && isHistoryClear(args))))
   {
     traceLog("builtin", "'%s' runs inside the shell itself - no fork, because it changes the shell's own state", args[0]);
-    parentRetValue = handleBuiltin(args, env, initialDirectory) == 0 ? 0 : -1;
-    free(args);
-    goto closeFiles;
+    int savedOutput = -1, savedError = -1;
+    if (redirectionCount > 0) // no child to redirect, so redirect the shell itself for a moment
+    {
+      savedOutput = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 10);
+      savedError = fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, 10);
+      for (int k = 0; k < redirectionCount; k++)
+        if (redirections[k].target != STDIN_FILENO) // stdin stays the terminal
+          dup2(redirections[k].source, redirections[k].target);
+    }
+    int status = handleBuiltin(args, env, initialDirectory);
+    fflush(stdout);
+    if (savedOutput != -1)
+    {
+      dup2(savedOutput, STDOUT_FILENO);
+      close(savedOutput);
+    }
+    if (savedError != -1)
+    {
+      dup2(savedError, STDERR_FILENO);
+      close(savedError);
+    }
+    builtinStatus = status;
+    parentRetValue = status == 0 ? 0 : -1;
+    goto cleanUp;
   }
 
   pid_t pid = fork();
   if (pid == -1)
   {
-    free(args);
     perror("fork");
     parentRetValue = -1;
-    goto closeFiles;
+    goto cleanUp;
   }
   else if (pid == 0)
   {
@@ -338,56 +490,40 @@ int executePipelineComponent(PipelineComponent *pc, char ***env, int fds[][2], i
       setpgid(0, *processGroup); // following processes added to previous group
 
     if (!isBackground) // background processes won't have access to terminal
+    {
+      if (i == 0) // the parent does this too: whoever runs first wins, so there is no race
+        tcsetpgrp(STDIN_FILENO, getpgrp());
       disableRawMode();
+    }
     signal(SIGINT, SIG_DFL);
+    signal(SIGTSTP, SIG_DFL); // Ctrl+Z pauses the job
+    signal(SIGTTOU, SIG_DFL);
 
-    int exitError = 0;
+    // connect the pipes first, then the redirections in the order they were typed:
+    // an explicit redirect wins over the pipe, and  2>&1 | grep  sends errors into the pipe
+    bool connected = true;
+    if (i != 0 && dup2(fds[i - 1][0], STDIN_FILENO) == -1)
+      connected = false;
+    if (i != commandCount - 1 && dup2(fds[i][1], STDOUT_FILENO) == -1)
+      connected = false;
+    for (int k = 0; k < redirectionCount; k++)
+      if (dup2(redirections[k].source, redirections[k].target) == -1)
+        connected = false;
 
-    // if infile or outfile connect them
-    if (infile && dup2(infilefd, STDIN_FILENO) == -1)
-    {
-      exitError = 1;
-      goto exitChild;
-    }
-    if (outfile && dup2(outfilefd, STDOUT_FILENO) == -1)
-    {
-      exitError = 1;
-      goto exitChild;
-    }
-
-    // connect rest of the pipes (an explicit redirect wins over the pipe)
-    if (i != 0 && !infile && dup2(fds[i - 1][0], STDIN_FILENO) == -1)
-    {
-      exitError = 1;
-      goto exitChild;
-    }
-    if (i != commandCount - 1 && !outfile && dup2(fds[i][1], STDOUT_FILENO) == -1)
-    {
-      exitError = 1;
-      goto exitChild;
-    }
-
-  exitChild:
-    // close all pipes as necessary ones are already duped above
+    // the originals are not needed any more, they are already duped above
     closePipes(fds, pipeCount);
-
-    // close the files if opened
-    if (infile)
-      close(infilefd);
-    if (outfile)
-      close(outfilefd);
-
-    if (exitError)
+    closeRedirections(redirections, redirectionCount);
+    if (!connected)
     {
-      free(args);
-      _exit(exitError);
+      perror("dup2");
+      _exit(STATUS_FAILURE);
     }
 
     // handle builtins
     if (isBuiltin(args[0]))
     {
       int status = handleBuiltin(args, env, initialDirectory);
-      free(args);
+      fflush(stdout);
       _exit(status == 0 ? 0 : STATUS_FAILURE);
     }
 
@@ -396,7 +532,7 @@ int executePipelineComponent(PipelineComponent *pc, char ***env, int fds[][2], i
     {
       traceLog("builtin", "child %d runs Procshell's own '%s' (our C code, no exec)", (int)getpid(), args[0]);
       int status = handleMyImplementedBuiltin(args, env, initialDirectory);
-      free(args);
+      fflush(stdout);
       _exit(status == 0 ? 0 : STATUS_FAILURE);
     }
 
@@ -424,8 +560,6 @@ int executePipelineComponent(PipelineComponent *pc, char ***env, int fds[][2], i
     execve(path, args, *env); // if it returns then that's an error
     perror(args[0]);
 
-    free(path);
-    free(args);
     _exit(126); // command found but couldn't execute
   }
   else // parent
@@ -443,14 +577,11 @@ int executePipelineComponent(PipelineComponent *pc, char ***env, int fds[][2], i
     // give the parent the process id of the child
     pids[i] = pid;
     traceLog("fork", "child %d created for '%s' -> process group %d", pid, args[0], *processGroup);
-    free(args);
-  closeFiles:
-    // parent closing all infiles/outfiles it opened
-    if (infilefd != -1)
-      close(infilefd);
-    if (outfilefd != -1)
-      close(outfilefd);
-
-    return parentRetValue;
   }
+
+cleanUp:
+  closeRedirections(redirections, redirectionCount);
+  free(redirections);
+  free(args);
+  return parentRetValue;
 }

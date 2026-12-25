@@ -33,4 +33,7 @@ fclean: clean
 
 re: fclean all
 
-.PHONY: all clean fclean re
+test: all
+	python3 tests/run_tests.py
+
+.PHONY: all clean fclean re test

@@ -1,4 +1,7 @@
-# Tests required
+# Tests
+
+Most of this is automated: run `make test` (see `run_tests.py`).
+The list below is for trying things by hand.
 
 ## Test input parsing
 

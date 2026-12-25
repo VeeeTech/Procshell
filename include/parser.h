@@ -4,24 +4,32 @@
 #include <stdbool.h>
 
 /**
- * @brief Extract the tokens from input
+ * @brief Splits a line into words and operators. Words keep a "raw" form (see parser.c)
+ * and are expanded just before their command runs.
  * @warning Free required
  *
  * @param input input string
- * @param env enviornment variable array
- * @return VectorToken* Vector of tokens
+ * @return VectorToken* Vector of tokens, NULL on a syntax error (already printed)
  */
-VectorToken *getTokens(char *input, char **env);
+VectorToken *getTokens(const char *input);
 
 /**
- * @brief expands the token and evaluates $ENV
+ * @brief Expands ~, $NAME, ${NAME} and $? in one raw word
  * @warning Free required
  *
- * @param input input string
+ * @param token raw word
  * @param env enviornment variable array
- * @return Token* token
+ * @param patternOut set to a glob pattern if the word has an unquoted wildcard (free required)
+ * @return Token* the expanded word
  */
-Token *expandToken(Token *token, bool isOperator, bool isDQuotes, bool isSQuotes, char **env);
+Token *expandToken(const Token *token, char **env, Token **patternOut);
+
+/**
+ * @brief Expands every word of a command, including wildcards, replacing its raw tokens
+ *
+ * @return int status: return -1 if error else 0
+ */
+int expandComponent(PipelineComponent *pc, char **env);
 
 /**
  * @brief Splits the tokens into parsed output
@@ -43,6 +51,12 @@ Commands *splitCommands(VectorToken *tokenVec);
  * @return Token*
  */
 Token *createToken(char *str, int len, bool isOperator, int capacity);
+
+/**
+ * @brief Duplicates a token
+ * @warning Free required
+ */
+Token *copyToken(const Token *token);
 
 /**
  * @brief insert the given character into the token char array

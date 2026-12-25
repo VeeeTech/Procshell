@@ -135,23 +135,6 @@ int handleMyImplementedBuiltin(char **args, char ***env, char *initialDirectory)
 void closePipes(int fds[][2], int n);
 
 /**
- * @brief Given a Pipeline component finds if there is any redirectioin operator in the command
- *
- * If there's a redirection operator then what is the input file or output file
- *
- * Which index does the actual command end at
- *
- * @param pc Pipeline component
- * @param infile reference to input file
- * @param outfile reference to output file
- * @param commandEnd reference to integer of commandend
- *
- * @return isAppendWrite: if outfile exists and the mode is append then true else false
- */
-bool findInOutFileAndCommandEnd(
-    PipelineComponent *pc, char **infile, char **outfile, int *commandEnd);
-
-/**
  * @brief Free previous enviornment variable
  *
  * @param env array of enviornment variables

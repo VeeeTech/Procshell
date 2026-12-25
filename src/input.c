@@ -28,6 +28,69 @@ void disableRawMode()
   }
 }
 
+/* Prints "$ " and the line being typed, with the cursor back where it was. */
+static void redrawLine(char *buffer, size_t lastPosition, size_t currPosition)
+{
+  printPrompt(PROMPT);
+  writeBufferOnTerminal(buffer, lastPosition, termCols);
+  seek(lastPosition, currPosition, termCols);
+}
+
+/* Moves to the start of the line being typed and wipes it from the screen. */
+static void eraseLine(size_t currPosition)
+{
+  seek(currPosition, 0, termCols);
+  printf("\r\033[J");
+  fflush(stdout);
+}
+
+/* Makes room for needed characters plus the final '\0'. */
+static int growBuffer(char **buffer, size_t *size, size_t needed)
+{
+  if (needed < *size)
+    return 0;
+  size_t newSize = MAX(*size * 2, needed + 1);
+  char *grown = realloc(*buffer, newSize);
+  if (!grown)
+    return -1;
+  *buffer = grown;
+  *size = newSize;
+  return 0;
+}
+
+/* Tab: types what can be completed; if nothing can, lists the matches below the line. */
+static int handleTab(char **buffer, size_t *size, size_t *lastPosition, size_t *currPosition)
+{
+  Completion completion;
+  if (completeLine(*buffer, *currPosition, &completion) == -1)
+    return -1;
+
+  size_t len = strlen(completion.insertion);
+  if (len > 0)
+  {
+    if (growBuffer(buffer, size, *lastPosition + len) == -1)
+    {
+      freeCompletion(&completion);
+      return -1;
+    }
+    eraseLine(*currPosition);
+    memmove(*buffer + *currPosition + len, *buffer + *currPosition, *lastPosition - *currPosition);
+    memcpy(*buffer + *currPosition, completion.insertion, len);
+    *lastPosition += len;
+    *currPosition += len;
+    redrawLine(*buffer, *lastPosition, *currPosition);
+  }
+  else if (completion.count > 1)
+  {
+    seek(*currPosition, *lastPosition, termCols);
+    printf("\n");
+    printCompletions(&completion, termCols);
+    redrawLine(*buffer, *lastPosition, *currPosition);
+  }
+  freeCompletion(&completion);
+  return 0;
+}
+
 int getInputString(ForgettingDoublyLinkedList *history, char **input)
 {
   char *buffer = NULL;
@@ -47,6 +110,14 @@ int getInputString(ForgettingDoublyLinkedList *history, char **input)
   {
     // Use read() to get one byte from standard input
     ssize_t nread = read(STDIN_FILENO, &c, 1);
+    int readError = errno;
+    if (termCols > 0 && jobsNeedNotice()) // a job finished while the user is typing
+    {
+      eraseLine(currPosition);
+      notifyJobs();
+      redrawLine(buffer, lastPosition, currPosition);
+    }
+    errno = readError;
     if (nread == -1)
     {
       if (errno == EINTR) // EINTR means the function was interrupted by a signal!
@@ -55,14 +126,6 @@ int getInputString(ForgettingDoublyLinkedList *history, char **input)
         if (whichSignal == SIGWINCH)
         {
           whichSignal = INT_MIN;
-        }
-        else if (whichSignal == SIGCHLD)
-        {
-          whichSignal = INT_MIN;
-          printf("\r");
-          printPrompt(PROMPT);
-          writeBufferOnTerminal(buffer, lastPosition, termCols);
-          seek(lastPosition, currPosition, termCols);
         }
         else
         {
@@ -98,9 +161,17 @@ int getInputString(ForgettingDoublyLinkedList *history, char **input)
       write(STDOUT_FILENO, "\n", 1);
       break;
     }
-    else if (c == 12 || c == 13 || c == 11 || c == 9) //  Ctrl + L   Ctrl + M   Ctrl + K   \t
+    else if (c == 12 || c == 13 || c == 11) //  Ctrl + L   Ctrl + M   Ctrl + K
     {
       continue;
+    }
+    else if (c == '\t')
+    {
+      if (handleTab(&buffer, &buffer_size, &lastPosition, &currPosition) == -1)
+      {
+        free(buffer);
+        return -1;
+      }
     }
     else if (c == '\x1b') // '\x1b' is the escape character
     {
@@ -132,6 +203,11 @@ int getInputString(ForgettingDoublyLinkedList *history, char **input)
           lastPosition = len;
           currPosition = len;
 
+          if (growBuffer(&buffer, &buffer_size, len) == -1)
+          {
+            free(buffer);
+            return -1;
+          }
           // update the buffer with new history string
           myStrcpy(buffer, currentHistory->command);
           writeBufferOnTerminal(buffer, lastPosition, termCols);
@@ -157,6 +233,11 @@ int getInputString(ForgettingDoublyLinkedList *history, char **input)
             lastPosition = len;
             currPosition = len;
 
+            if (growBuffer(&buffer, &buffer_size, len) == -1)
+            {
+              free(buffer);
+              return -1;
+            }
             // update the buffer with new history string
             myStrcpy(buffer, currentHistory->command);
             writeBufferOnTerminal(buffer, lastPosition, termCols);
@@ -277,16 +358,10 @@ int getInputString(ForgettingDoublyLinkedList *history, char **input)
     }
 
     // Resize buffer if it's full
-    if (lastPosition >= buffer_size)
+    if (growBuffer(&buffer, &buffer_size, lastPosition + 1) == -1)
     {
-      buffer_size *= 2;
-      char *temp = realloc(buffer, buffer_size);
-      if (temp == NULL)
-      {
-        free(buffer);
-        return -1;
-      }
-      buffer = temp;
+      free(buffer);
+      return -1;
     }
   }
 

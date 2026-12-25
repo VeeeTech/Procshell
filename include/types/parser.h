@@ -94,6 +94,7 @@ enum Seperator
 typedef struct Token
 {
   bool isOperator; /**< True if the token is an operator. */
+  bool isQuoted;   /**< True if part of the word was in quotes. */
   char *token;     /**< The string value of the token. */
   int len;
   int capacity;
@@ -103,8 +104,6 @@ DEFINE_VECTOR(Token)
 typedef struct PipelineComponent
 {
   VectorToken *tokens; /**< Vector of tokens in this component. */
-  bool isLt;           /**< True if component contains '<'. */
-  bool isGt;           /**< True if component contains '>'. */
 } PipelineComponent;
 DEFINE_VECTOR(PipelineComponent)
 

@@ -187,17 +187,26 @@ int commandHelp(char **args)
   printf("  sysinfo                     OS, CPUs, memory, load average, shell uptime\n");
   printf("  procinfo [pid]              process ids, group, session, priority, resource limits\n");
   printf("  signal [-g] <pid> <signal>  send stop / cont / term / kill ... (signal -l lists them)\n");
-  printf("  history [n]                 numbered list of past commands\n\n");
+  printf("  history [n | -c]            numbered list of past commands, -c clears it\n\n");
+
+  printf("%sJob control%s\n", b, r);
+  printf("  Ctrl+Z                      pause the running command\n");
+  printf("  jobs                        list background and paused jobs\n");
+  printf("  fg [%%n]                     continue a job in the foreground\n");
+  printf("  bg [%%n]                     continue a paused job in the background\n\n");
 
   printf("%sAI%s\n", b, r);
   printf("  ai <request>                turn plain English into commands, e.g. ai make a folder demo\n\n");
 
   printf("%sShell builtins%s\n", b, r);
-  printf("  cd  export  unset  source  echo  pwd  env  which  exit\n\n");
+  printf("  cd  export  unset  alias  unalias  source  echo  pwd  env  which  exit\n\n");
 
   printf("%sSyntax%s\n", b, r);
   printf("  a | b    pipe          a && b   run b if a succeeds     a || b   run b if a fails\n");
   printf("  a ; b    one by one    a &      run in background       > >> <   redirection\n");
+  printf("  2> 2>>   errors to a file       2>&1    errors with the output\n");
+  printf("  * ? [ab] wildcards     ~        home folder             $NAME $? variables, last status\n");
+  printf("  Tab      complete a command or file name\n");
   return 0;
 }
 

@@ -11,12 +11,13 @@ void handleSignal(int sig)
   }
   else if (sig == SIGCHLD)
   {
-    // reap every finished background job (signals can merge, so loop); keep errno intact
+    // record every background process that finished, stopped or continued (signals can merge, so loop); keep errno intact
     int savedErrno = errno;
-    while (waitpid(-1, NULL, WNOHANG) > 0)
-      ;
+    pid_t pid;
+    int status;
+    while ((pid = waitpid(-1, &status, WNOHANG | WUNTRACED | WCONTINUED)) > 0)
+      updateJobProcess(pid, status);
     errno = savedErrno;
-    whichSignal = SIGCHLD;
   }
   else if (sig == SIGWINCH)
   {
@@ -246,6 +247,12 @@ bool isGt(Token *input)
   return (input->isOperator && strcmp(input->token, ">") == 0);
 }
 
+const char *shellCommandNames[] = {
+    "ai", "alias", "bg", "cd", "chmode", "copy", "count", "diskuse", "display", "echo", "env", "exit",
+    "export", "fg", "fileinfo", "goto", "help", "history", "jobs", "makedir", "makefile", "makelink",
+    "move", "peek", "procinfo", "pwd", "quit", "remove", "search", "show", "signal", "source", "sysinfo",
+    "timeit", "trace", "tree", "unalias", "unset", "where", "which", NULL};
+
 bool isBuiltin(char *command)
 {
   if (myStrcmp(command, "export") == 0 ||
@@ -257,6 +264,10 @@ bool isBuiltin(char *command)
       myStrcmp(command, "goto") == 0 ||  // Procshell name for cd
       myStrcmp(command, "trace") == 0 || // changes shell state, so it runs in the shell itself
       myStrcmp(command, "procinfo") == 0 || // inspects the shell process itself
+      myStrcmp(command, "alias") == 0 ||
+      myStrcmp(command, "unalias") == 0 ||
+      myStrcmp(command, "fg") == 0 || // these two hand over the terminal
+      myStrcmp(command, "bg") == 0 ||
       myStrcmp(command, "timeit") == 0)  // runs a command line through the executor
   {
     return true;
@@ -341,6 +352,13 @@ int handleBuiltin(char **args, char ***env, char *initialDirectory)
   }
   else if (myStrcmp(args[0], "exit") == 0 || myStrcmp(args[0], "quit") == 0)
   {
+    static bool warned = false;
+    if (inMainShell() && !warned && hasStoppedJobs())
+    {
+      warned = true;
+      fprintf(stderr, "There are stopped jobs (see: jobs). Type %s again to leave anyway.\n", args[0]);
+      return -1;
+    }
     exit(EXIT_SUCCESS);
   }
   else if (myStrcmp(args[0], "source") == 0)
@@ -355,6 +373,26 @@ int handleBuiltin(char **args, char ***env, char *initialDirectory)
   {
     fflush(stdout);
     return commandProcinfo(args) == 0 ? 0 : -1;
+  }
+  else if (myStrcmp(args[0], "alias") == 0)
+  {
+    return commandAlias(args);
+  }
+  else if (myStrcmp(args[0], "unalias") == 0)
+  {
+    return commandUnalias(args);
+  }
+  else if (myStrcmp(args[0], "fg") == 0)
+  {
+    return commandFg(args); // the job's own exit status
+  }
+  else if (myStrcmp(args[0], "bg") == 0)
+  {
+    return commandBg(args);
+  }
+  else if (myStrcmp(args[0], "history") == 0) // only "history -c" comes here
+  {
+    return clearHistory();
   }
   else if (myStrcmp(args[0], "timeit") == 0)
   {
@@ -403,6 +441,7 @@ bool isMyImplementedBuiltin(char *command)
       myStrcmp(command, "makelink") == 0 ||
       myStrcmp(command, "sysinfo") == 0 ||
       myStrcmp(command, "signal") == 0 ||
+      myStrcmp(command, "jobs") == 0 ||
       myStrcmp(command, "history") == 0)
   {
     return true;
@@ -470,6 +509,8 @@ int handleMyImplementedBuiltin(char **args, char ***env, char *initialDirectory)
     return commandSysinfo(args);
   else if (myStrcmp(args[0], "signal") == 0)
     return commandSignal(args);
+  else if (myStrcmp(args[0], "jobs") == 0)
+    return commandJobs(args);
   else if (myStrcmp(args[0], "history") == 0)
     return commandHistory(args);
   return -1;
@@ -482,49 +523,6 @@ void closePipes(int fds[][2], int n)
     close(fds[i][0]);
     close(fds[i][1]);
   }
-}
-
-bool findInOutFileAndCommandEnd(PipelineComponent *pc, char **infile, char **outfile, int *commandEnd)
-{
-  Token **tokens = pc->tokens->data;
-  bool isAppendOutputFile = false;
-
-  if (pc->isLt)
-  {
-    int i = 0;
-    while (i < (int)pc->tokens->size)
-    {
-      if (isLt(tokens[i]))
-      {
-        *infile = tokens[i + 1]->token;
-        *commandEnd = MIN(*commandEnd, i);
-      }
-      i++;
-    }
-  }
-
-  if (pc->isGt)
-  {
-    int i = 0;
-    while (i < (int)pc->tokens->size)
-    {
-      if (isGt(tokens[i]))
-      {
-        *outfile = tokens[i + 1]->token;
-        *commandEnd = MIN(*commandEnd, i);
-        isAppendOutputFile = false;
-      }
-      else if (isAppend(tokens[i]))
-      {
-        *outfile = tokens[i + 1]->token;
-        *commandEnd = MIN(*commandEnd, i);
-        isAppendOutputFile = true;
-      }
-      i++;
-    }
-  }
-
-  return isAppendOutputFile;
 }
 
 Token *createToken(char *str, int len, bool isOperator, int capacity)
@@ -552,9 +550,18 @@ Token *createToken(char *str, int len, bool isOperator, int capacity)
   newStr[len] = '\0';
   tok->token = newStr;
   tok->isOperator = isOperator;
+  tok->isQuoted = false;
   tok->capacity = capacity;
   tok->len = len;
   return tok;
+}
+
+Token *copyToken(const Token *token)
+{
+  Token *copy = createToken(token->token, token->len, token->isOperator, MAX(token->len, 1));
+  if (copy)
+    copy->isQuoted = token->isQuoted;
+  return copy;
 }
 
 int insertInTokenChar(Token *token, char c)
@@ -614,8 +621,6 @@ PipelineComponent *createPipelineComponent()
     return NULL;
   }
 
-  pc->isGt = 0;
-  pc->isLt = 0;
   pc->tokens = vt; // +1 for NULL
 
   return pc;
@@ -739,9 +744,15 @@ AIQuestions *createAIQuestions()
   return aiQuestions;
 }
 
-bool isDelimiter(Token *token)
+bool isFileRedirect(Token *token)
 {
-  return (isPipe(token) || isLogicalOp(token) || isSemicolon(token) || (isLt(token) && token->isOperator) || (isGt(token) && token->isOperator) || (isAppend(token) && token->isOperator));
+  return isLt(token) || isGt(token) || isAppend(token) ||
+         (token->isOperator && (strcmp(token->token, "2>") == 0 || strcmp(token->token, "2>>") == 0));
+}
+
+bool isRedirect(Token *token)
+{
+  return isFileRedirect(token) || (token->isOperator && strchr(token->token, '>') != NULL);
 }
 
 void freeToken(Token *token)

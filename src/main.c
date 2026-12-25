@@ -11,6 +11,8 @@ sigset_t shellOrigMask;        // signal mask at startup - children get this bac
 char *procshellHome = NULL;    // folder that contains the procshell binary (and ai/interface.py)
 char *procshellDataDir = NULL; // ~/.procshell - AI temp/context files
 time_t procshellStartTime = 0; // when the shell started
+int lastExitStatus = 0;        // $?
+char ***shellEnvironment = NULL;
 
 void shellLoop(char **env);
 
@@ -59,6 +61,20 @@ static char *createDataDirectory(void)
   return strdup(path);
 }
 
+/* ~/.procshellrc: aliases, exports and other commands to run when the shell starts. */
+static void runStartupFile(char ***env, char *initialDirectory)
+{
+  const char *home = getenv("HOME");
+  char path[PATH_MAX];
+  if (!home || snprintf(path, sizeof(path), "%s/.procshellrc", home) >= (int)sizeof(path))
+    return;
+  if (access(path, R_OK) == 0)
+  {
+    char *args[] = {"source", path, NULL};
+    commandSource(args, env, initialDirectory);
+  }
+}
+
 int main(int argc, char const *argv[], char *envp[])
 {
   (void)argc;
@@ -71,7 +87,11 @@ int main(int argc, char const *argv[], char *envp[])
   sa.sa_flags = 0;
   sigemptyset(&sa.sa_mask);
 
-  sigaction(SIGINT, &sa, NULL);
+  sigaction(SIGINT, &sa, NULL); // interrupts read(), so Ctrl+C drops the line being typed
+
+  // These two can arrive at any time: without SA_RESTART they could interrupt the write()
+  // that prints the prompt, and the prompt would be lost.
+  sa.sa_flags = SA_RESTART;
   sigaction(SIGCHLD, &sa, NULL);
   sigaction(SIGWINCH, &sa, NULL);
 
@@ -83,10 +103,7 @@ int main(int argc, char const *argv[], char *envp[])
    */
   signal(SIGTTOU, SIG_IGN); // so background writes don’t stop
 
-  /**
-   * Ctrl+Z (SIGTSTP): Procshell has no fg/bg yet, so a stopped job could never be resumed
-   * and the shell would wait for it forever. Ignore it in the shell and its children.
-   */
+  // Ctrl+Z pauses the running job (its processes restore the default action), never the shell
   signal(SIGTSTP, SIG_IGN);
 
   struct winsize w;
@@ -95,6 +112,7 @@ int main(int argc, char const *argv[], char *envp[])
   else
     termCols = 80; // not a real terminal: avoid dividing by zero in the line editor
 
+  initJobs();
   procshellHome = findHomeDirectory(argv[0]);
   procshellDataDir = createDataDirectory();
 
@@ -104,7 +122,7 @@ int main(int argc, char const *argv[], char *envp[])
 
 void shellLoop(char **envp)
 {
-  history = createFDLL(100);
+  history = createFDLL(HISTORY_CAPACITY);
   if (tcgetattr(STDIN_FILENO, &orig_termios) == -1)
   {
     fprintf(stderr, "procshell: stdin is not a terminal\n");
@@ -122,20 +140,25 @@ void shellLoop(char **envp)
     fprintf(stderr, "environment duplication failed\n");
     exit(EXIT_FAILURE);
   }
+  shellEnvironment = &env;
   char *userName = myGetenv("LOGNAME", env);
+  loadHistory();
 
   printBanner();
+  runStartupFile(&env, initialDirectory);
 
   int status = 0;
   while (1)
   {
+    if (jobsNeedNotice())
+      notifyJobs();
     if (status == 0)
       printShellStart(env, userName);
     status = getInputString(history, &input);
     if (input == NULL || status != 0)
       continue;
 
-    VectorToken *tokenVec = getTokens(input, env);
+    VectorToken *tokenVec = getTokens(input);
     if (tokenVec == NULL)
     {
       fprintf(stderr, "Lexical phase failed\n");
@@ -146,18 +169,14 @@ void shellLoop(char **envp)
 
     if (tokenVec->size > 0)
     {
-      if (history->size > 0)
-      {
-        if (myStrcmp(input, history->tail->command) != 0)
-          insertInFDLL(history, input);
-      }
-      else
-      {
-        insertInFDLL(history, input);
-      }
+      rememberCommand(input);
     }
     free(input); // free the input string
     input = NULL;
+
+    tokenVec = expandAliases(tokenVec);
+    if (tokenVec == NULL)
+      continue;
 
     Commands *allCommands = splitCommands(tokenVec);
     if (allCommands == NULL)
@@ -171,9 +190,9 @@ void shellLoop(char **envp)
     for (size_t i = 0; i < allCommands->commands->size; i++)
     {
       Command *command = allCommands->commands->data[i];
-      int commandStatus = executeCommand(command, &env, initialDirectory);
-      if (commandStatus == STATUS_INTERRUPTED)
-        break; // Ctrl+C stops the rest of the line (like bash); a normal failure does not
+      lastExitStatus = executeCommand(command, &env, initialDirectory);
+      if (STOPS_THE_LINE(lastExitStatus))
+        break; // Ctrl+C or Ctrl+Z stops the rest of the line (like bash); a normal failure does not
     }
     freeCommands(allCommands);
   }
